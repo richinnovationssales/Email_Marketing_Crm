@@ -9,7 +9,8 @@
     "generate": "prisma generate",
     "db:reset": "prisma migrate reset --force --skip-generate",
     "start:prod": "node dist/index.js",
-    "create:superadmin": "ts-node scripts/createSuperAdmin.ts",
+    "create:superadmin": "ts-node src/scripts/createSuperAdmin.ts",
+    "backfill:mailgun": "ts-node src/scripts/backfillMailgunEvents.ts",
     "postinstall": "prisma generate && ts-node scripts/createSuperAdmin.ts"
   },
   "keywords": [],

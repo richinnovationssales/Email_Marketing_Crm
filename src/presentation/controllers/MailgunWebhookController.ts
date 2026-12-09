@@ -60,8 +60,10 @@ export class MailgunWebhookController {
       console.error(`[WEBHOOK ERROR] ${receivedAt} | event=${eventType} | recipient=${recipient} | error=${errorMessage}`);
       console.error(`[WEBHOOK ERROR STACK] ${errorStack}`);
 
-      // Always return 200 to Mailgun to prevent retries for processing errors
-      return res.status(200).json({
+      // Answer 5xx so Mailgun retries (it retries for several hours). Answering 200 here used to
+      // silently lose any event that hit a transient database error. Retries are safe: the
+      // (mailgunId, eventType, contactEmail) unique index rejects duplicates.
+      return res.status(500).json({
         message: 'Webhook received but processing failed',
         error: errorMessage,
       });

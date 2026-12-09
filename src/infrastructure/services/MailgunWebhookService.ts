@@ -22,6 +22,8 @@ export interface MailgunWebhookPayload {
       };
     };
     recipient?: string;
+    /** 'temporary' failures are retried by Mailgun; 'permanent' ones are final. */
+    severity?: string;
     tags?: string[];
     'user-variables'?: Record<string, any>;
     'delivery-status'?: {
@@ -109,13 +111,37 @@ export class MailgunWebhookService {
    * Process incoming webhook event
    */
   async processWebhook(payload: MailgunWebhookPayload): Promise<WebhookProcessingResult> {
-    const eventData = payload['event-data'];
+    return this.processEvent(payload['event-data']);
+  }
+
+  /**
+   * Store one Mailgun event. Used by the webhook and by the Events API backfill script
+   * (Mailgun's Events API items have the same shape as webhook `event-data`).
+   *
+   * Throws on infrastructure errors (database down, etc.) so the webhook can answer 5xx and
+   * Mailgun retries. Dedupe is enforced by the unique index on (mailgunId, eventType, contactEmail),
+   * not by a check-then-insert, so concurrent retries cannot double-insert.
+   *
+   * @param options.checkExisting extra SELECT before inserting; only for backfills, which may run
+   *   against a database where the unique index has not been applied yet.
+   */
+  async processEvent(
+    eventData: MailgunWebhookPayload['event-data'],
+    options: { checkExisting?: boolean } = {}
+  ): Promise<WebhookProcessingResult> {
+    if (!eventData || typeof eventData.event !== 'string') {
+      // Malformed payload: a retry can never fix it, so acknowledge instead of looping
+      return { success: true, eventType: 'unknown', message: 'Event ignored: malformed event-data' };
+    }
+
     const mailgunEvent = eventData.event.toLowerCase();
 
     console.log(`Processing Mailgun webhook: ${mailgunEvent} for ${eventData.recipient}`);
 
     // Resolve campaign and client IDs: tags -> user-variables -> message-id lookup
-    const { clientId, campaignId } = await this.resolveIds(eventData);
+    const resolved = await this.resolveIds(eventData);
+    const { clientId } = resolved;
+    let campaignId = resolved.campaignId;
 
     if (!clientId) {
       // Not one of our campaign emails (e.g. Mailgun "Test" button sample payload,
@@ -130,6 +156,17 @@ export class MailgunWebhookService {
       };
     }
 
+    // A temporary failure is only a delivery attempt: Mailgun retries and later sends either
+    // "delivered" or a permanent "failed". Storing it would count a bounce that never happened
+    // and put a deliverable address on the suppression list.
+    if (mailgunEvent === 'failed' && (eventData.severity || '').toLowerCase() === 'temporary') {
+      return {
+        success: true,
+        eventType: mailgunEvent,
+        message: 'Temporary failure ignored (Mailgun will retry)',
+      };
+    }
+
     // Map Mailgun event to our event type
     const eventType = this.mapMailgunEventToType(mailgunEvent);
     if (!eventType) {
@@ -141,41 +178,72 @@ export class MailgunWebhookService {
       };
     }
 
-    // Check for duplicate events
     const mailgunId = eventData.id;
-    if (await this.emailEventRepository.exists(mailgunId, eventType)) {
-      console.log(`Duplicate event detected: ${mailgunId}`);
-      return {
-        success: true,
-        eventType: mailgunEvent,
-        message: 'Duplicate event ignored',
-      };
+    const duplicate: WebhookProcessingResult = {
+      success: true,
+      eventType: mailgunEvent,
+      message: 'Duplicate event ignored',
+    };
+
+    if (options.checkExisting && (await this.emailEventRepository.exists(mailgunId, eventType))) {
+      return duplicate;
     }
 
-    // Create email event record
-    const emailEvent = await this.emailEventRepository.create({
-      clientId,
-      campaignId: campaignId || undefined,
-      contactEmail: eventData.recipient || '',
-      eventType,
-      mailgunId,
-      errorMessage: eventData['delivery-status']?.message,
-      metadata: {
-        clientInfo: eventData['client-info'],
-        geolocation: eventData.geolocation,
-        url: eventData.url,
-        deliveryStatus: eventData['delivery-status'],
-      },
-      timestamp: new Date(eventData.timestamp * 1000),
-    });
-
-    // Update campaign analytics if campaign ID exists
-    if (campaignId) {
-      await this.campaignAnalyticsService.incrementMetric(campaignId, eventType, mailgunEvent);
-    }
-
-    // Handle suppression list updates for bounces, complaints, and unsubscribes
+    // Suppression first: it is an idempotent upsert, so if it fails we throw, Mailgun retries the
+    // whole event, and nothing has been "used up" by the dedupe check yet.
     await this.handleSuppressionListUpdate(eventType, eventData.recipient || '', clientId, eventData, mailgunEvent);
+
+    const insert = (withCampaign: string | null) =>
+      this.emailEventRepository.create({
+        clientId,
+        campaignId: withCampaign || undefined,
+        contactEmail: eventData.recipient || '',
+        eventType,
+        mailgunId,
+        errorMessage: eventData['delivery-status']?.message,
+        metadata: {
+          clientInfo: eventData['client-info'],
+          geolocation: eventData.geolocation,
+          url: eventData.url,
+          deliveryStatus: eventData['delivery-status'],
+        },
+        timestamp: new Date(eventData.timestamp * 1000),
+      });
+
+    let emailEvent;
+    try {
+      emailEvent = await insert(campaignId);
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code === 'P2002') {
+        // Unique index hit: this exact event is already stored
+        console.log(`Duplicate event detected: ${mailgunId}`);
+        return duplicate;
+      }
+      if (code === 'P2003' && campaignId) {
+        // Campaign no longer exists (deleted after sending). Keep the event at client level.
+        console.warn(`Campaign ${campaignId} not found for ${mailgunEvent} event; storing without campaign`);
+        campaignId = null;
+        try {
+          emailEvent = await insert(null);
+        } catch (retryError) {
+          if ((retryError as { code?: string })?.code === 'P2002') return duplicate;
+          throw retryError;
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    // Per-campaign counters are a convenience copy of what EmailEvent already holds (and can be
+    // rebuilt by the Recalculate action), so a failure here must not make Mailgun re-send the event.
+    if (campaignId) {
+      try {
+        await this.campaignAnalyticsService.incrementMetric(campaignId, eventType, mailgunEvent);
+      } catch (error) {
+        console.error(`Failed to update campaign counters for ${campaignId}:`, error);
+      }
+    }
 
     console.log(`Webhook processed successfully: ${eventType} event created`);
 

@@ -59,6 +59,8 @@ export class EmailEventRepository {
         metadata: d.metadata ? JSON.stringify(d.metadata) : null,
         timestamp: d.timestamp || now,
       })),
+      // (mailgunId, eventType, contactEmail) is unique - never fail a send because a row already exists
+      skipDuplicates: true,
     });
   }
 
@@ -126,81 +128,37 @@ export class EmailEventRepository {
   }
 
   /**
-   * Cohort-based overview for a client: only emails SENT inside the date window are
-   * considered, and every other metric is measured against that same cohort
-   * (distinct campaign+contact pairs), so delivered/bounced can never exceed sent.
-   * Bounces are net: a pair that bounced/failed but was eventually delivered is not a bounce.
+   * Per-event-type counts for a client, each event counted by its OWN timestamp
+   * (the same way Mailgun's dashboard counts), so a delivery or open that happens
+   * after the send date still lands in the window it happened in.
+   *
+   * total  = number of event rows
+   * unique = distinct (campaign, recipient) pairs, i.e. "how many recipients"
    */
-  async getClientCohortCounts(clientId: string, startDate?: Date, endDate?: Date) {
+  async getClientEventTotals(
+    clientId: string,
+    startDate?: Date,
+    endDate?: Date
+  ): Promise<Record<string, { total: number; unique: number }>> {
     const startCond = startDate ? Prisma.sql`AND "timestamp" >= ${startDate}` : Prisma.empty;
     const endCond = endDate ? Prisma.sql`AND "timestamp" <= ${endDate}` : Prisma.empty;
 
-    type Row = {
-      sent: bigint;
-      cohort_pairs: bigint;
-      delivered: bigint;
-      bounced: bigint;
-      complaints: bigint;
-      opened: bigint;
-      clicked: bigint;
-      unique_opens: bigint;
-      unique_clicks: bigint;
-    };
-
-    const rows = await prisma.$queryRaw<Row[]>`
-      WITH sent_events AS (
-        SELECT "campaignId", "contactEmail"
-        FROM "EmailEvent"
-        WHERE "clientId" = ${clientId}
-          AND "eventType" = 'SENT'
-          AND "campaignId" IS NOT NULL
-          ${startCond}
-          ${endCond}
-      ),
-      cohort AS (
-        SELECT DISTINCT "campaignId", "contactEmail" FROM sent_events
-      ),
-      per_pair AS (
-        SELECT
-          c."campaignId",
-          c."contactEmail",
-          COALESCE(bool_or(ev."eventType" = 'DELIVERED'), false)                AS delivered,
-          COALESCE(bool_or(ev."eventType" IN ('BOUNCED', 'FAILED')), false)     AS bounced,
-          COALESCE(bool_or(ev."eventType" = 'COMPLAINED'), false)               AS complained,
-          COUNT(*) FILTER (WHERE ev."eventType" = 'OPENED')                     AS opens,
-          COUNT(*) FILTER (WHERE ev."eventType" = 'CLICKED')                    AS clicks
-        FROM cohort c
-        LEFT JOIN "EmailEvent" ev
-          ON ev."clientId" = ${clientId}
-         AND ev."campaignId" = c."campaignId"
-         AND ev."contactEmail" = c."contactEmail"
-        GROUP BY c."campaignId", c."contactEmail"
-      )
-      SELECT
-        (SELECT COUNT(*) FROM sent_events)                       AS sent,
-        COUNT(*)                                                 AS cohort_pairs,
-        COUNT(*) FILTER (WHERE delivered)                        AS delivered,
-        COUNT(*) FILTER (WHERE bounced AND NOT delivered)        AS bounced,
-        COUNT(*) FILTER (WHERE complained)                       AS complaints,
-        COALESCE(SUM(opens), 0)                                  AS opened,
-        COALESCE(SUM(clicks), 0)                                 AS clicked,
-        COUNT(*) FILTER (WHERE opens > 0)                        AS unique_opens,
-        COUNT(*) FILTER (WHERE clicks > 0)                       AS unique_clicks
-      FROM per_pair
+    const rows = await prisma.$queryRaw<{ eventType: string; total: bigint; uniq: bigint }[]>`
+      SELECT "eventType",
+             COUNT(*) AS total,
+             COUNT(DISTINCT (COALESCE("campaignId", '') || '|' || "contactEmail")) AS uniq
+      FROM "EmailEvent"
+      WHERE "clientId" = ${clientId}
+        ${startCond}
+        ${endCond}
+      GROUP BY "eventType"
     `;
 
-    const r = rows[0];
-    return {
-      totalSent: Number(r?.sent ?? 0),
-      cohortPairs: Number(r?.cohort_pairs ?? 0),
-      totalDelivered: Number(r?.delivered ?? 0),
-      totalBounced: Number(r?.bounced ?? 0),
-      totalComplaints: Number(r?.complaints ?? 0),
-      totalOpened: Number(r?.opened ?? 0),
-      totalClicked: Number(r?.clicked ?? 0),
-      uniqueOpens: Number(r?.unique_opens ?? 0),
-      uniqueClicks: Number(r?.unique_clicks ?? 0),
-    };
+    const result: Record<string, { total: number; unique: number }> = {};
+    for (const r of rows) {
+      result[r.eventType] = { total: Number(r.total), unique: Number(r.uniq) };
+    }
+    return result;
   }
 
   /**

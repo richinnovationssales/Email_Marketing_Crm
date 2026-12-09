@@ -396,7 +396,10 @@ model EmailEvent {
   errorMessage String?
   metadata     String? // JSON for additional data
 
+  // One row per Mailgun event per recipient. Makes webhook retries / replays idempotent.
+  @@unique([mailgunId, eventType, contactEmail])
   @@index([clientId, eventType])
+  @@index([clientId, timestamp])
   @@index([campaignId])
   @@index([timestamp])
 }
