@@ -4,6 +4,7 @@ import Mailgun from 'mailgun.js';
 import { PrismaClient } from '@prisma/client';
 import { EmailEventRepository } from '../repositories/EmailEventRepository';
 import { SuppressionListService } from './SuppressionListService';
+import { MailgunMetricsService, TagMetrics } from './MailgunMetricsService';
 
 const prisma = new PrismaClient();
 
@@ -18,6 +19,14 @@ export interface AnalyticsOverview {
   clickRate: number;
   bounceRate: number;
   deliveryRate: number;
+  /**
+   * totalOpened / totalClicked are UNIQUE recipients, the same basis openRate / clickRate use.
+   * The raw event counts (a recipient opening 5 times = 5) are exposed separately.
+   */
+  totalOpenEvents?: number;
+  totalClickEvents?: number;
+  /** Where these numbers came from. 'mailgun' = Mailgun Metrics API (matches the dashboard). */
+  source?: 'mailgun' | 'local';
 }
 
 export interface CampaignAnalyticsSummary {
@@ -52,6 +61,7 @@ export class MailgunAnalyticsService {
   private domain: string;
   private emailEventRepository: EmailEventRepository;
   private suppressionListService: SuppressionListService;
+  private metricsService: MailgunMetricsService;
 
   constructor() {
     const apiKey = process.env.MAILGUN_API_KEY;
@@ -64,6 +74,7 @@ export class MailgunAnalyticsService {
     this.domain = domain;
     this.emailEventRepository = new EmailEventRepository();
     this.suppressionListService = new SuppressionListService();
+    this.metricsService = new MailgunMetricsService();
 
     const mailgun = new Mailgun(FormData);
     this.mg = mailgun.client({
@@ -74,7 +85,11 @@ export class MailgunAnalyticsService {
   }
 
   /**
-   * Get analytics overview for a client (from database)
+   * Analytics overview for a client.
+   *
+   * Default source is Mailgun's Metrics API filtered by the client's `client-<id>` tag, so the
+   * numbers match the Mailgun dashboard. If Mailgun can't be reached (or ANALYTICS_SOURCE=local),
+   * falls back to counting our own EmailEvent rows.
    */
   async getClientAnalyticsOverview(
     clientId: string,
@@ -82,56 +97,92 @@ export class MailgunAnalyticsService {
     endDate?: Date
   ): Promise<AnalyticsOverview> {
     const tag = '[analytics/overview]';
-    const started = Date.now();
 
-    // Cohort-based counts: everything is measured against emails SENT in the window,
-    // so delivered/bounced can never exceed sent.
-    const cohort = await this.emailEventRepository.getClientCohortCounts(clientId, startDate, endDate);
+    if (process.env.ANALYTICS_SOURCE !== 'local') {
+      try {
+        return await this.getOverviewFromMailgun(clientId, startDate, endDate);
+      } catch (error) {
+        console.error(
+          `${tag} Mailgun Metrics API failed, falling back to local events:`,
+          error instanceof Error ? error.message : error
+        );
+      }
+    }
 
-    // Diagnostic only: raw per-event-type row counts for the same window. Raw counts are
-    // what used to be returned; they mix events from different send dates and include
-    // repeated delivery/failure events per recipient.
-    const rawCounts = await this.emailEventRepository.countByClient(clientId, startDate, endDate);
-    const raw = Object.fromEntries(rawCounts.map((c) => [c.eventType, c.count]));
+    return this.getOverviewFromLocalEvents(clientId, startDate, endDate);
+  }
 
-    const { totalSent, totalDelivered, totalOpened, totalClicked, totalBounced, totalComplaints } = cohort;
+  private static pct(num: number, den: number): number {
+    return den > 0 ? Math.min(100, Math.round((num / den) * 10000) / 100) : 0;
+  }
 
-    const pct = (num: number, den: number) =>
-      den > 0 ? Math.min(100, Math.round((num / den) * 10000) / 100) : 0;
+  private async getOverviewFromMailgun(
+    clientId: string,
+    startDate?: Date,
+    endDate?: Date
+  ): Promise<AnalyticsOverview> {
+    // Mailgun needs a bounded window; default to the last 30 days when none is given
+    const end = endDate ?? new Date();
+    const start = startDate ?? new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000);
 
-    const openRate = pct(cohort.uniqueOpens, totalDelivered);
-    const clickRate = pct(cohort.uniqueClicks, totalDelivered);
-    const bounceRate = pct(totalBounced, totalSent);
-    const deliveryRate = pct(totalDelivered, totalSent);
+    const m: TagMetrics = await this.metricsService.getTagMetrics(`client-${clientId}`, start, end);
+    const pct = MailgunAnalyticsService.pct;
 
     console.log(
-      `${tag} client=${clientId} start=${startDate?.toISOString() ?? 'none'} end=${endDate?.toISOString() ?? 'none'} ` +
-        `took=${Date.now() - started}ms\n` +
-        `${tag} raw event rows in window: ${JSON.stringify(raw)}\n` +
-        `${tag} cohort: ${JSON.stringify(cohort)}\n` +
-        `${tag} rates: open=${openRate} click=${clickRate} bounce=${bounceRate} delivery=${deliveryRate}`
+      `[analytics/overview] source=mailgun client=${clientId} ` +
+        `start=${start.toISOString()} end=${end.toISOString()} ${JSON.stringify(m)}`
     );
-    if (cohort.totalSent < cohort.cohortPairs) {
-      console.warn(`${tag} sent (${cohort.totalSent}) < distinct cohort pairs (${cohort.cohortPairs}) - unexpected`);
-    }
-    if ((raw.DELIVERED ?? 0) > (raw.SENT ?? 0)) {
-      console.warn(
-        `${tag} raw DELIVERED (${raw.DELIVERED}) > raw SENT (${raw.SENT}) in window: ` +
-          `events from sends outside the window and/or duplicate delivery events are in range`
-      );
-    }
+
+    return {
+      totalSent: m.accepted,
+      totalDelivered: m.delivered,
+      totalOpened: m.uniqueOpened,
+      totalClicked: m.uniqueClicked,
+      totalBounced: m.permanentFailed,
+      totalComplaints: m.complained,
+      openRate: pct(m.uniqueOpened, m.delivered),
+      clickRate: pct(m.uniqueClicked, m.delivered),
+      bounceRate: pct(m.permanentFailed, m.accepted),
+      deliveryRate: pct(m.delivered, m.accepted),
+      totalOpenEvents: m.opened,
+      totalClickEvents: m.clicked,
+      source: 'mailgun',
+    };
+  }
+
+  private async getOverviewFromLocalEvents(
+    clientId: string,
+    startDate?: Date,
+    endDate?: Date
+  ): Promise<AnalyticsOverview> {
+    const counts = await this.emailEventRepository.getClientEventTotals(clientId, startDate, endDate);
+    const total = (type: string) => counts[type]?.total ?? 0;
+    const unique = (type: string) => counts[type]?.unique ?? 0;
+    const pct = MailgunAnalyticsService.pct;
+
+    const totalSent = total('SENT');
+    const totalDelivered = total('DELIVERED');
+    const totalBounced = total('BOUNCED') + total('FAILED');
+
+    console.log(
+      `[analytics/overview] source=local client=${clientId} ` +
+        `start=${startDate?.toISOString() ?? 'none'} end=${endDate?.toISOString() ?? 'none'} ${JSON.stringify(counts)}`
+    );
 
     return {
       totalSent,
       totalDelivered,
-      totalOpened,
-      totalClicked,
+      totalOpened: unique('OPENED'),
+      totalClicked: unique('CLICKED'),
       totalBounced,
-      totalComplaints,
-      openRate,
-      clickRate,
-      bounceRate,
-      deliveryRate,
+      totalComplaints: total('COMPLAINED'),
+      openRate: pct(unique('OPENED'), totalDelivered),
+      clickRate: pct(unique('CLICKED'), totalDelivered),
+      bounceRate: pct(totalBounced, totalSent),
+      deliveryRate: pct(totalDelivered, totalSent),
+      totalOpenEvents: total('OPENED'),
+      totalClickEvents: total('CLICKED'),
+      source: 'local',
     };
   }
 
